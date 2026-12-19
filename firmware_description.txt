@@ -1,0 +1,134 @@
+result specs:
+min speed = 0.007 Deg/s, max speed = 1500.0 Deg/s
+max accel = 8000 Deg/s
+angle percision = ~0.08 Deg (limited by AS5600)
+
+wiring to esp32:
+D13 - tmc2209 enable
+D27 - tmc2209 step
+D26 - tmc2209 dir
+D16, D17 - tmc2209 uart
+D22 - as5600 scl
+D21 - as5600 sda
+
+target angle - can be positive and can be negative. it set direction of motion via its sign
+speed - absolute value. direction of velocity located inside target angle sign too
+accel - can be positive and can be negative
+
+| targt | speed | accel | 
+|   -   |   0   |   0   |  * RES_ENDLESS_ACT (speed is zero, so motor never move)
+|   -   |   n   |   0   |  * RES_STARTED (motor reach its destination)
+|   +   |   0   |   0   |  * RES_ENDLESS_ACT (speed is zero, so motor never move)
+|   +   |   n   |   0   |  * RES_STARTED (motor reach its destination)
+|   -   |   0   |   -   |  * RES_STARTED (motor starts to move slowly and will increase its
+|       |       |       |    speed each second)
+|   -   |   n   |   -   |  * RES_STARTED (motor starts to move at certain speed and will
+|       |       |       |    increase its speed each second)
+|   +   |   0   |   -   |  * RES_ENDLESS_ACT (motor never reach its destination)
+|   +   |   n   |   -   |  * RES_STARTED / RES_ENDLESS_ACT. if speed is large enough to
+|       |       |       |    reach target angle without becoming negative -> RES_STARTED.
+|       |       |       |    otherwise -> RES_ENDLESS_ACT
+|   -   |   0   |   +   |  * RES_ENDLESS_ACT (motor never reach its destination)
+|   -   |   n   |   +   |  * RES_STARTED / RES_ENDLESS_ACT. if speed is large enough to
+|       |       |       |    reach target angle without becoming positive -> RES_STARTED.
+|       |       |       |    otherwise -> RES_ENDLESS_ACT
+|   +   |   0   |   +   |  * RES_STARTED (motor starts to move slowly and will increase its
+|       |       |       |    speed each second)
+|   +   |   n   |   +   |  * RES_STARTED (motor starts to move at certain speed and will
+|       |       |       |    increase its speed each second)
+
+- if the motor reaches the configured minimum or maximum angle limits while moving to its
+  destination, RES_HIT_LIMITS is returned and motion stops
+- and aslo worth to note that angle limits will not take into account if acttion is continuous
+  speed motion (OP_MOVE_SPEED)
+
+action target angles are in INT32_MIN and INT32_MAX range, and while action is performed
+curr_angle (opcode = 0x22) in status structure will be equal to angle from start of motion.
+so for example if motion started on 20 Deg rel to home and target angle is 2000 Deg rel to home
+(and angle limits are not set) then while this action is executed curr_angle will change from 20
+to 2000.
+but when new action is sent, angle will be reseted and will be between -180 and 180 rel to home.
+
+
+how to structure request:
+| 4 bytes   | 1 byte    | 2 bytes | 1 byte | n-bytes | 2 bytes |
+| signature | data_size | req_id  | opcode | payload | CRC-16  |
+                        |<---------- data ---------->|
+signature - request variant of signature = 0x75096D69 "u<09>mi"
+req_id    - unique id of this request
+opcode    - command (operation) code (see table below)
+payload   - command payload (its arguments if they required)
+crc-16    - CRC-16/MODBUS
+
+how response will be structured:
+| 4 bytes   | 1 byte    | 2 bytes | 1 byte | n-bytes | 2 bytes |
+| signature | data_size | req_id  | status | payload | CRC-16  |
+                        |<---------- data ---------->|
+signature - response variant of signature = 0x75096D6F "u<09>mo"
+req_id    - id of request that was sent before
+status    - status code (see table below)
+payload   - response payload (data to be returned if required)
+crc-16    - CRC-16/MODBUS
+
+operation codes:
+# config commands: --------------------------------------------------------------------------------------------------------
+0x00 - reset config      -                      - resets config
+0x01 - set motor id      - unit32 id            - set certain id to that motor block 
+0x02 - set home position - uint32 angle         - set home position (angle between 0 and 360000 mdeg)
+0x03 - set angle limits  - int32 min; int32 max - set min and max angles relative to home (between -180000 and 180000 mDeg) (if min=0 and max=0 clear any angle limits)
+0x04 - set max speed     - uint32 max_speed     - set max absolute value of speed (between 7 and 150000 mDeg/s)
+0x05 - set max accel     - uint16 max_accel     - set max absolute value of accel (between 0 and 8000 Deg/(s^2))
+0x06 - invert direciotn  -                      - toggle basic rotatoion direction
+# motion commands: --------------------------------------------------------------------------------------------------------
+0x10 - absolute move to  - int32 angle; uint32 speed; int16 accel - ACK - absolute angle in millidegrees (relative to home)
+0x11 - relative move to  - int32 delta; uint32 speed; int16 accel - ACK - relative angle in millidegrees (relative to current position)
+0x12 - move with speed   - int8 dir; uint32 speed; int16 accel    - ACK - continuous rotation with speed and acceleration. dir: +1 - clockwise, -1 - counterclockwise
+0x13 - move to home      - uint32 speed, uint16 accel             - ACK - move to configured home position (ignores)
+0x14 - pause any motion  -                                        - ACK - pause motion (if motion is already paused -> resume motion)
+0x15 - skip any motion   -                                        - ACK - skip current motion and start the next one
+# telemetry: --------------------------------------------------------------------------------------------------------------
+0x20 - get status        - current status structure
+0x21 - get curr request  - uint16 current req_id
+0x22 - is paused         - uint8 is current motion paused: 0 - no, 1 - yes
+0x23 - get angle         - int32 angle relative to home (multiturn from start of motion)
+0x24 - get speed         - uint32 current absolute speed in mDeg/s
+0x25 - get raw angle     - uint16 raw AS5600 angle
+0x26 - get target angle  - int32 target angle relative to home
+0x27 - get target speed  - uint32 target absolute speed in mDeg/s
+0x28 - get target accel  - int16 target absolute accel in Deg/(s^2)
+0x29 - get motor id      - uint32 id of this motor block
+0x2A - get config        - config structure
+
+ACK - means that acknowledgement will be sent (RES_STARTED) to user when command execution starts
+
+status codes:
+0x00 - started          - RES_STARTED      -             - acknowledge about action start
+0x01 - completed        - RES_COMPLETED    - return data - operation completed (can be return of all commands)
+0x02 - hit limits       - RES_HIT_LIMITS   -             - motion command completed by hiting setted angle limits
+0x03 - err: queue full  - RES_QUEUE_FULL   -             - error - requests internal stack already full 
+0x04 - err: endless act - RES_ENDLESS_ACT  -             - error - this motion command will never end (except "move with speed")
+
+structures:
+# config structure: -------------------------------------------------------------------------------------------------------
+struct config{
+  uint32  motor_id = 0; 
+  uint32  home_position = 0;    // in mDeg
+  int32   min_angle = 0;        // in mDeg
+  int32   max_angle = 0;        // in mDeg
+  uint32  max_speed = 1500000;  // absolute value in mDeg/s
+  int16   max_accel = 8000;     // in Deg/(s^2)
+  uint8   basic_direction = 0;  // 1 - direction is inverted, 0 - otherwise
+};
+# status structure: -------------------------------------------------------------------------------------------------------
+struct status{
+  uint16  curr_request;
+  uint8   isPaused;
+  int32   curr_angle;    // in mDeg (from home, counting from start of motion)
+  uint32  curr_speed;    // in mDeg/s
+  uint16  raw_angle;     // between 0 and AS5600_RESOLUTION
+  int32   target_angle;  // in mDeg
+  uint32  target_speed;  // absolute value in mDeg/s
+  int16   target_accel;  // in Deg/(s^2)
+};
+
+!!! structures are packed into payload, without padding
